@@ -1,6 +1,7 @@
 package com.radaeli.createondemand.forge1201.demand;
 
 import com.radaeli.createondemand.demand.DemandEngine.*;
+import com.radaeli.createondemand.demand.CatalogIndex;
 import com.simibubi.create.content.logistics.BigItemStack;
 import com.simibubi.create.content.logistics.stockTicker.StockTickerBlockEntity;
 import com.simibubi.create.foundation.gui.*;
@@ -29,8 +30,8 @@ public final class DemandPanel {
     private final java.util.function.Supplier<String> address;
     private final List<AbstractWidget> widgets = new ArrayList<>();
     private CompoundTag snapshot = new CompoundTag(), preview = new CompoundTag();
-    private final List<CompoundTag> catalog = new ArrayList<>();
-    private List<CompoundTag> producers = List.of();
+    private CatalogIndex<ItemKey, CatalogEntry> catalog = CatalogIndex.empty();
+    private List<CatalogEntry> producers = List.of();
     private static final AllGuiTextures FRAME = AllGuiTextures.SCHEDULE;
     private static final int INSET = 26, TEXT_COLOR = 0xF2F2F2, TITLE_COLOR = 0x30303A;
     private EditBox quantity;
@@ -50,6 +51,29 @@ public final class DemandPanel {
     private record ContentRow(Component label, ItemStack item) {
         ContentRow(Component label) { this(label, ItemStack.EMPTY); }
     }
+    private record CatalogEntry(CompoundTag recipe, ItemStack output) {}
+    private static final class ItemKey {
+        private final net.minecraft.world.item.Item item;
+        private final CompoundTag tag;
+
+        private ItemKey(ItemStack stack) {
+            this.item = stack.getItem();
+            CompoundTag stackTag = stack.getTag();
+            this.tag = stackTag == null ? null : stackTag.copy();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof ItemKey key
+                    && item == key.item
+                    && Objects.equals(tag, key.tag);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * System.identityHashCode(item) + Objects.hashCode(tag);
+        }
+    }
     public DemandPanel(Screen host, StockTickerBlockEntity ticker, Runnable refresh, java.util.function.Supplier<String> address) {
         this.host = host; this.ticker = ticker; this.refresh = refresh; this.address = address;
         send("open", new CompoundTag());
@@ -63,8 +87,19 @@ public final class DemandPanel {
     }
     public void receive(CompoundTag tag) {
         if (tag.getLong("Pos") != ticker.getBlockPos().asLong()) return;
-        snapshot = tag; catalog.clear();
-        for (Tag v : tag.getList("Catalog", Tag.TAG_COMPOUND)) catalog.add((CompoundTag) v);
+        snapshot = tag;
+        List<CatalogEntry> entries = new ArrayList<>();
+        for (Tag value : tag.getList("Catalog", Tag.TAG_COMPOUND)) {
+            CompoundTag recipe = (CompoundTag) value;
+            ItemStack output = stack(recipe.getCompound("Output").getString("Item"));
+            if (output.isEmpty()) continue;
+            entries.add(new CatalogEntry(recipe, output.copyWithCount(1)));
+        }
+        catalog = new CatalogIndex<>(
+                entries,
+                entry -> new ItemKey(entry.output()),
+                Comparator.comparing((CatalogEntry entry) ->
+                        entry.recipe().getString("Location") + entry.recipe().getUUID("Id")));
         highlights.clear();
         for (Tag value : tag.getList("Highlights", Tag.TAG_COMPOUND)) highlights.add(stack(((CompoundTag) value).getString("Item")));
         Set<UUID> activeOrders = new HashSet<>();
@@ -73,7 +108,7 @@ public final class DemandPanel {
         if (tag.contains("Error")) deleting.clear();
         refresh.run();
         if (tag.contains("Preview") && panel == 1 && tag.getInt("Quantity") == amount()
-                && !producers.isEmpty() && tag.getUUID("Root").equals(producers.get(producer).getUUID("Id"))) {
+                && !producers.isEmpty() && tag.getUUID("Root").equals(producers.get(producer).recipe().getUUID("Id"))) {
             preview = tag.getCompound("Preview"); previewQuantity = amount(); previewRoot = tag.getUUID("Root");
         }
         if (tag.getBoolean("Accepted")) { showOrders(); }
@@ -83,20 +118,25 @@ public final class DemandPanel {
         try { return ItemStack.of(TagParser.parseTag(encoded)); }
         catch (Exception ignored) { return ItemStack.EMPTY; }
     }
-    public List<CompoundTag> producers(ItemStack item) {
-        return catalog.stream().filter(t -> ItemStack.isSameItemSameTags(stack(t.getCompound("Output").getString("Item")), item))
-                .sorted(Comparator.comparing(t -> t.getString("Location") + t.getUUID("Id"))).toList();
+    public List<CatalogEntry> producers(ItemStack item) {
+        if (item.isEmpty()) return List.of();
+        return catalog.producers(new ItemKey(item));
     }
-    public boolean highlighted(ItemStack item) { return highlights.stream().anyMatch(stack -> ItemStack.isSameItemSameTags(stack, item)); }
-    public boolean craftable(ItemStack item) { return !producers(item).isEmpty(); }
+    public boolean highlighted(ItemStack item) {
+        return highlights.stream().anyMatch(stack -> ItemStack.isSameItemSameTags(stack, item));
+    }
+    public boolean craftable(ItemStack item) {
+        return !item.isEmpty() && catalog.craftable(new ItemKey(item));
+    }
     public List<BigItemStack> combine(List<List<BigItemStack>> source, String query) {
         List<BigItemStack> result = new ArrayList<>();
         if (view != 2) for (List<BigItemStack> group : source) for (BigItemStack entry : group)
             if (result.stream().noneMatch(e -> ItemStack.isSameItemSameTags(e.stack, entry.stack))) result.add(entry);
-        if (view != 1) for (CompoundTag recipe : catalog) {
-            ItemStack item = stack(recipe.getCompound("Output").getString("Item"));
-            if (item.isEmpty() || !matches(item, query)) continue;
-            if (result.stream().noneMatch(e -> ItemStack.isSameItemSameTags(e.stack, item))) result.add(new BigItemStack(item, 0));
+        if (view != 1) for (CatalogEntry recipe : catalog.entries()) {
+            ItemStack item = recipe.output();
+            if (!matches(item, query)) continue;
+            if (result.stream().noneMatch(e -> ItemStack.isSameItemSameTags(e.stack, item)))
+                result.add(new BigItemStack(item.copy(), 0));
         }
         if (view == 2) {
             for (BigItemStack entry : result) entry.count = ticker.getLastClientsideStockSnapshotAsSummary() == null ? 0
@@ -129,7 +169,7 @@ public final class DemandPanel {
         // A single producer needs no selector. Multiple producers use Create's native selection control.
         if (producers.size() > 1) {
             List<Component> options = new ArrayList<>();
-            for (int i = 0; i < producers.size(); i++) options.add(text("producer_option", i + 1, producers.get(i).getString("Location")));
+            for (int i = 0; i < producers.size(); i++) options.add(text("producer_option", i + 1, producers.get(i).recipe().getString("Location")));
             producerLabel = new Label(x + INSET, y + 81, Component.empty()).colored(TEXT_COLOR);
             ScrollInput selector = new SelectionScrollInput(x + INSET - 2, y + 77, contentWidth() + 4, 18)
                     .forOptions(options).titled(text("producer_select").copy()).writingTo(producerLabel).setState(0)
@@ -176,13 +216,13 @@ public final class DemandPanel {
         try { int value = Integer.parseInt(quantity.getValue()); return value >= 1 && value <= 65536 ? value : 0; }
         catch (NumberFormatException e) { return 0; }
     }
-    private CompoundTag selection() { CompoundTag tag = new CompoundTag(); tag.putUUID("Root", producers.get(producer).getUUID("Id")); tag.putInt("Quantity", amount()); return tag; }
+    private CompoundTag selection() { CompoundTag tag = new CompoundTag(); tag.putUUID("Root", producers.get(producer).recipe().getUUID("Id")); tag.putInt("Quantity", amount()); return tag; }
     private void requestPreview() {
         if (producers.isEmpty() || amount() < 1) return;
         preview = new CompoundTag(); previewRoot = null; scroll = 0; send("preview", selection());
     }
     private boolean ready() {
-        return amount() > 0 && amount() == previewQuantity && previewRoot != null && previewRoot.equals(producers.get(producer).getUUID("Id"))
+        return amount() > 0 && amount() == previewQuantity && previewRoot != null && previewRoot.equals(producers.get(producer).recipe().getUUID("Id"))
                 && preview.getString("Error").isEmpty();
     }
     private void send(String action, CompoundTag tag) { tag.putString("Action", action); tag.putLong("Pos", ticker.getBlockPos().asLong()); DemandNetwork.send(tag); }
@@ -210,7 +250,7 @@ public final class DemandPanel {
         ItemStack product = ItemStack.EMPTY;
         int contentTop;
         if (panel == 1) {
-            CompoundTag recipe = producers.get(producer);
+            CompoundTag recipe = producers.get(producer).recipe();
             product = stack(recipe.getCompound("Output").getString("Item"));
             g.drawString(mc.font, text("quantity"), x + INSET, y + 57, TEXT_COLOR, false);
             contentTop = y + (producers.size() > 1 ? 106 : 84);
